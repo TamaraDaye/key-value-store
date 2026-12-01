@@ -1,14 +1,13 @@
 #![allow(unused)]
-use crate::sst::SSTable;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
+use std::fmt::Display;
 use std::fs::File;
-use std::io::Write;
+use std::io::IoSliceMut;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-
 
 const MAX_HEIGHT: usize = 16;
 const NULL_IDX: u32 = u32::MAX;
@@ -60,11 +59,14 @@ pub struct TableEntry<'a> {
     pub value_bytes: &'a [u8],
 }
 
-pub struct Engine <W: Writer>{
-    ssfile: SSTable<W>,
-    active_memtable: MemTable,
-    frozen_memtables: Option<VecDeque<Arc<MemTable>>>,
-}
+
+// pub struct Engine <W: Writer>{
+//     // ssfile: SSTable<W>,
+//     active_memtable: MemTable,
+//     frozen_memtables: Option<VecDeque<Arc<MemTable>>>,
+// }
+//
+#[derive(Debug)]
 pub struct SkipNode {
     pub key: ByteSlice,
     pub value: ValueEntry,
@@ -73,7 +75,35 @@ pub struct SkipNode {
     pub next: [u32; MAX_HEIGHT],
 }
 
+impl Display for SkipNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SkipNode {{ key : {}..{}, ",
+            self.key.offset,
+            self.key.offset + self.key.len
+        )?;
 
+        match self.value {
+            ValueEntry::Value(slice) => {
+                write!(f, "value: {}..{}, ", slice.offset, slice.offset + slice.len)?;
+            }
+            ValueEntry::Tombstone => {
+                write!(f, "value: Tombstone, ")?;
+            }
+        };
+
+        write!(
+            f,
+            "sequence: {}, height: {}, next: {:?} }}",
+            self.seq_number,
+            self.height,
+            &self.next[..self.height as usize],
+        )
+    }
+}
+
+#[derive(Debug)]
 pub struct MemTable {
     column_family: String,
     byte_arena: Vec<u8>,
@@ -82,43 +112,6 @@ pub struct MemTable {
     rng_state: usize,
 }
 
-pub struct MemTableIterator<'a> {
-    curr_node: usize,
-    mem_table: &'a MemTable,
-}
-
-impl<'a> Iterator for MemTableIterator<'a> {
-    type Item = TableEntry<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.curr_node == NULL_IDX as usize {
-            return None;
-        }
-
-        let next_idx = self.mem_table.nodes[self.curr_node].next[0] as usize;
-
-        self.curr_node = next_idx;
-
-        if next_idx == NULL_IDX as usize {
-            return None;
-        }
-
-        let node = &self.mem_table.nodes[next_idx];
-        let (op_type, value_bytes) = match node.value {
-            ValueEntry::Value(slice) => (OpType::Put, self.mem_table.get_bytes(slice)),
-            ValueEntry::Tombstone => (OpType::Delete, &[][..]),
-        };
-
-        let key_bytes = self.mem_table.get_bytes(node.key);
-
-        Some(TableEntry {
-            op_type,
-            key_bytes,
-            seq_num: node.seq_number as u64,
-            value_bytes,
-        })
-    }
-}
 impl MemTable {
     pub fn new(capacity_bytes: usize, column_family: String) -> Self {
         let head = SkipNode {
@@ -159,7 +152,6 @@ impl MemTable {
         ByteSlice { offset, len }
     }
 
-    #[inline]
     fn get_bytes(&self, slice: ByteSlice) -> &[u8] {
         let start = slice.offset as usize;
         let end = start + (slice.len as usize);
@@ -179,12 +171,7 @@ impl MemTable {
     }
 
     #[inline]
-    fn compare_internal_key(
-        a_key: &[u8],
-        a_seq: u64,
-        b_key: &[u8],
-        b_seq: u64,
-    ) -> Ordering {
+    fn compare_internal_key(a_key: &[u8], a_seq: u64, b_key: &[u8], b_seq: u64) -> Ordering {
         a_key.cmp(b_key).then_with(|| b_seq.cmp(&a_seq))
     }
 
@@ -259,8 +246,58 @@ impl MemTable {
     }
 }
 
+pub struct MemTableIterator<'a> {
+    curr_node: usize,
+    mem_table: &'a MemTable,
+}
+
+impl<'a> Iterator for MemTableIterator<'a> {
+    type Item = TableEntry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.curr_node == NULL_IDX as usize {
+            return None;
+        }
+
+        let next_idx = self.mem_table.nodes[self.curr_node].next[0] as usize;
+
+        self.curr_node = next_idx;
+
+        if next_idx == NULL_IDX as usize {
+            return None;
+        }
+
+        let node = &self.mem_table.nodes[next_idx];
+        let (op_type, value_bytes) = match node.value {
+            ValueEntry::Value(slice) => (OpType::Put, self.mem_table.get_bytes(slice)),
+            ValueEntry::Tombstone => (OpType::Delete, &[][..]),
+        };
+
+        let key_bytes = self.mem_table.get_bytes(node.key);
+
+        Some(TableEntry {
+            op_type,
+            key_bytes,
+            seq_num: node.seq_number as u64,
+            value_bytes,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_table() {
+        let mut table = MemTable::new(4096, "wizards".to_string());
+
+        table.put(b"daye", b"accountant", 20);
+        dbg!(table);
+
+        println!("not working i guess");
+        assert_eq!(true, true)
+    }
+
+
 }
