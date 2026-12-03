@@ -12,6 +12,7 @@ pub const ENTRY_HEADER_SIZE: usize = 13;
 pub const DEFAULT_BLOCK_SIZE: usize = 32 * 1024;
 pub const FOOTER_SIZE: usize = 24;
 pub const TABLE_MAGIC_NUMBER: u64 = 0x5253_4944_4955_4D31;
+pub const BLOCK_INDEX_SIZE: usize = 20;
 
 //Meta data for a single sst file
 #[derive(Default, Debug)]
@@ -28,8 +29,14 @@ pub struct TableMetaData {
 pub struct BlockIndex {
     pub block_offset: u32,
     pub block_size: u32,
+    pub max_key_len: u32,
     pub max_seq: u64,
-    pub max_key: Vec<u8>,
+    pub max_key_start: u32,
+}
+
+pub struct SparseIndex {
+    pub buffer: Vec<u8>,
+    pub entries: Vec<BlockIndex>,
 }
 
 //Index data for table
@@ -37,6 +44,7 @@ pub struct BlockIndex {
 pub struct TableFooter {
     pub index_block_offset: u64,
     pub index_block_len: u64,
+    pub index_metadata_len: u64,
     pub magic_number: u64,
 }
 
@@ -46,28 +54,22 @@ impl TableFooter {
 
         bytes[0..8].copy_from_slice(&self.index_block_offset.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.index_block_len.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.magic_number.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.index_block_len.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.magic_number.to_le_bytes());
 
         bytes
     }
 
     pub fn decode(footer: &[u8]) -> Result<Self, SSTError> {
-        let index_block_offset =
-            u64::from_le_bytes(footer[0..8].try_into().map_err(|_| SSTError::DecodeError)?);
-        let index_block_len = u64::from_le_bytes(
-            footer[8..16]
-                .try_into()
-                .map_err(|_| SSTError::DecodeError)?,
-        );
-        let magic_number = u64::from_le_bytes(
-            footer[9..24]
-                .try_into()
-                .map_err(|_| SSTError::DecodeError)?,
-        );
+        let index_block_offset = read_u64(&footer[0..8])?;
+        let index_block_len = read_u64(&footer[8..16])?;
+        let index_metadata_len = read_u64(&footer[16..24])?;
+        let magic_number = read_u64(&footer[24..32])?;
 
         Ok(Self {
             index_block_offset,
             index_block_len,
+            index_metadata_len,
             magic_number,
         })
     }
@@ -125,12 +127,24 @@ fn encode_entry_header(
     Ok(())
 }
 
+fn read_u32(bytes: &[u8]) -> Result<u32, SSTError> {
+    Ok(u32::from_le_bytes(
+        bytes.try_into().map_err(|_| SSTError::DecodeError)?,
+    ))
+}
+
+fn read_u64(bytes: &[u8]) -> Result<u64, SSTError> {
+    Ok(u64::from_le_bytes(
+        bytes.try_into().map_err(|_| SSTError::DecodeError)?,
+    ))
+}
+
 pub struct SSTableBuilder<W: Writer> {
     writer: W,
     block_buf: Vec<u8>,
     block_directory: BlockOffsetDirectory,
     block_offset: u32,
-    sparse_index: Vec<BlockIndex>,
+    sparse_index: SparseIndex,
     last_key: Vec<u8>,
     last_seq: u64,
     max_block_bytes: usize,
@@ -144,7 +158,10 @@ impl<W: Writer> SSTableBuilder<W> {
             block_buf: Vec::with_capacity(DEFAULT_BLOCK_SIZE),
             block_directory: BlockOffsetDirectory::new(),
             block_offset: 0,
-            sparse_index: vec![],
+            sparse_index: SparseIndex {
+                entries: vec![],
+                buffer: vec![],
+            },
             last_key: vec![],
             last_seq: 0,
             max_block_bytes: block_size,
@@ -202,11 +219,16 @@ impl<W: Writer> SSTableBuilder<W> {
 
         let block_size = u32::try_from(self.block_buf.len()).map_err(|_| SSTError::BlockFault)?;
 
-        self.sparse_index.push(BlockIndex {
+        let max_key_start = self.sparse_index.buffer.len() as u32;
+
+        self.sparse_index.buffer.extend_from_slice(&self.last_key);
+
+        self.sparse_index.entries.push(BlockIndex {
             block_offset: self.block_offset,
             block_size,
             max_seq: self.last_seq,
-            max_key: self.last_key.clone(),
+            max_key_len: self.last_key.len() as u32,
+            max_key_start,
         });
 
         self.block_offset += block_size;
@@ -223,8 +245,8 @@ impl<W: Writer> SSTableBuilder<W> {
 
         let index_block_offset = self.block_offset as u64;
 
-        for index in &self.sparse_index {
-            let key_len = u32::try_from(index.max_key.len()).map_err(|_| {
+        for index in &self.sparse_index.entries {
+            let key_len = u32::try_from(index.max_key_len).map_err(|_| {
                 io::Error::new(ErrorKind::InvalidInput, "index key length exceeds u32")
             })?;
 
@@ -235,8 +257,9 @@ impl<W: Writer> SSTableBuilder<W> {
             self.block_buf.extend_from_slice(&key_len.to_le_bytes());
             self.block_buf
                 .extend_from_slice(&index.max_seq.to_le_bytes());
-            self.block_buf.extend_from_slice(&index.max_key);
         }
+
+        self.block_buf.extend_from_slice(&self.sparse_index.buffer);
 
         let index_block_len = self.block_buf.len() as u64;
         self.writer
@@ -246,6 +269,8 @@ impl<W: Writer> SSTableBuilder<W> {
         let table_footer = TableFooter {
             index_block_offset,
             index_block_len,
+            index_metadata_len: (self.sparse_index.entries.len()
+                * std::mem::size_of::<BlockIndex>()) as u64,
             magic_number: TABLE_MAGIC_NUMBER,
         }
         .encode();
@@ -262,13 +287,15 @@ impl<W: Writer> SSTableBuilder<W> {
 }
 
 pub trait Reader: Read + Seek {
-    fn pread(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError>;
+    fn pread_exact(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError>;
 
     fn size(&self) -> Result<u64, SSTError>;
+
+    // fn pread_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError>;
 }
 
 impl Reader for File {
-    fn pread(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError> {
+    fn pread_exact(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError> {
         self.read_exact_at(buffer, offset)
             .map_err(SSTError::ReadError)?;
         Ok(())
@@ -279,20 +306,26 @@ impl Reader for File {
 
         Ok(table_size)
     }
+
+    // fn pread_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError> {
+    //     let mut n = 0;
+    //     self.read_at(buffer, offset)?;
+    //     Ok(())
+    // }
 }
 
 pub struct SSTableReader<R: Reader> {
     reader: R,
     sparse_index: Vec<BlockIndex>,
-    block: Vec<u8>, 
+    block: Vec<u8>,
 }
 
 impl<R: Reader> SSTableReader<R> {
     fn read_footer(&mut self) -> Result<TableFooter, SSTError> {
         let table_size = self.reader.size()?;
-        let mut table_footer = [0; 24];
+        let mut table_footer = [0; 32];
         self.reader
-            .pread(&mut table_footer, table_size - FOOTER_SIZE as u64)?;
+            .pread_exact(&mut table_footer, table_size - FOOTER_SIZE as u64)?;
         let table_footer = TableFooter::decode(&table_footer)?;
 
         if table_footer.magic_number != TABLE_MAGIC_NUMBER {
@@ -308,7 +341,53 @@ impl<R: Reader> SSTableReader<R> {
         Ok(table_footer)
     }
 
-    fn read_sparse_index(&mut self, table_footer: TableFooter) -> Result<(), SSTError>{ 
-        
+    fn read_sparse_index(&mut self, table_footer: TableFooter) -> Result<SparseIndex, SSTError> {
+        let mut buffer = vec![0u8; table_footer.index_block_len as usize];
+
+        self.reader
+            .pread_exact(&mut buffer, table_footer.index_block_offset)?;
+
+        let mut cursor = 0;
+
+        let mut sparse_index: Vec<BlockIndex> = Vec::new();
+
+        let keys = &buffer[table_footer.index_metadata_len as usize..];
+
+        let mut key_cursor = table_footer.index_metadata_len as usize;
+
+        while cursor < buffer[0..table_footer.index_metadata_len as usize].len() {
+            let block_offset = read_u32(&buffer[cursor..cursor + 4])?;
+            cursor += 4;
+            let block_size = read_u32(&buffer[cursor..cursor + 4])?;
+            cursor += 4;
+            let max_key_len = read_u32(&buffer[cursor..cursor + 4])? as u32;
+            cursor += 4;
+            let max_seq = read_u64(&buffer[cursor..cursor + 8])?;
+            cursor += 8;
+
+            sparse_index.push({
+                BlockIndex {
+                    block_offset,
+                    block_size,
+                    max_key_len,
+                    max_seq,
+                    max_key_start: key_cursor as u32,
+                }
+            });
+
+            key_cursor += max_key_len as usize;
+        }
+
+        let sparse_index = SparseIndex {
+            entries: sparse_index,
+            buffer: Vec::from(&buffer[table_footer.index_metadata_len as usize..]),
+        };
+
+        Ok(sparse_index)
+    }
+
+
+    fn read(&self, key: &[u8]) -> TableEntry<'_> {
+        todo!()
     }
 }
