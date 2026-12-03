@@ -1,7 +1,9 @@
 #![allow(unused)]
+use crate::errors::SSTError::{self, WriteError};
 use crate::storage_engine::{OpType, TableEntry, Writer};
 use std::fs::File;
-use std::io::{self, ErrorKind, IoSlice, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Seek, Write};
+use std::os::unix::prelude::FileExt;
 
 //Entry header is the size of the header for each database entry
 //block size is the size of a database block in a single page
@@ -47,6 +49,27 @@ impl TableFooter {
         bytes[16..24].copy_from_slice(&self.magic_number.to_le_bytes());
 
         bytes
+    }
+
+    pub fn decode(footer: &[u8]) -> Result<Self, SSTError> {
+        let index_block_offset =
+            u64::from_le_bytes(footer[0..8].try_into().map_err(|_| SSTError::DecodeError)?);
+        let index_block_len = u64::from_le_bytes(
+            footer[8..16]
+                .try_into()
+                .map_err(|_| SSTError::DecodeError)?,
+        );
+        let magic_number = u64::from_le_bytes(
+            footer[9..24]
+                .try_into()
+                .map_err(|_| SSTError::DecodeError)?,
+        );
+
+        Ok(Self {
+            index_block_offset,
+            index_block_len,
+            magic_number,
+        })
     }
 }
 
@@ -129,7 +152,7 @@ impl<W: Writer> SSTableBuilder<W> {
         }
     }
 
-    pub fn add(&mut self, entry: TableEntry) {
+    pub fn add(&mut self, entry: TableEntry) -> Result<(), SSTError> {
         let mut header = [0u8; ENTRY_HEADER_SIZE];
 
         encode_entry_header(
@@ -148,9 +171,11 @@ impl<W: Writer> SSTableBuilder<W> {
         self.last_key.clear();
         self.last_key.extend_from_slice(entry.key_bytes);
         self.last_seq = entry.seq_num;
+
+        Ok(())
     }
 
-    fn check_block_capacity(&mut self, entry_size: usize) -> io::Result<()> {
+    fn check_block_capacity(&mut self, entry_size: usize) -> Result<(), SSTError> {
         if (self.block_buf.len()
             + ENTRY_HEADER_SIZE
             + entry_size
@@ -166,46 +191,57 @@ impl<W: Writer> SSTableBuilder<W> {
         Ok(())
     }
 
-    fn flush_block(&mut self) -> io::Result<()> {
+    fn flush_block(&mut self) -> Result<(), SSTError> {
         self.block_directory.finish();
         self.block_buf
             .extend_from_slice(self.block_directory.as_slice());
 
-        self.writer.write_all(&self.block_buf)?;
-        let index = BlockIndex {
+        self.writer
+            .write_all(&self.block_buf)
+            .map_err(SSTError::WriteError)?;
+
+        let block_size = u32::try_from(self.block_buf.len()).map_err(|_| SSTError::BlockFault)?;
+
+        self.sparse_index.push(BlockIndex {
             block_offset: self.block_offset,
-            block_size: self.block_buf.len() as u32,
+            block_size,
             max_seq: self.last_seq,
             max_key: self.last_key.clone(),
-        };
+        });
 
-        self.sparse_index.push(index);
-        self.block_offset += self.block_buf.len() as u32;
+        self.block_offset += block_size;
         self.table_size += self.block_buf.len();
         self.block_buf.clear();
         self.block_directory.clear();
         Ok(())
     }
 
-    fn finish(&mut self) -> io::Result<()> {
-        self.flush_block()?;
+    pub fn finish(mut self) -> Result<(), SSTError> {
+        if self.block_directory.num_entries > 0 {
+            self.flush_block()?;
+        }
+
         let index_block_offset = self.block_offset as u64;
 
         for index in &self.sparse_index {
+            let key_len = u32::try_from(index.max_key.len()).map_err(|_| {
+                io::Error::new(ErrorKind::InvalidInput, "index key length exceeds u32")
+            })?;
+
             self.block_buf
                 .extend_from_slice(&index.block_offset.to_le_bytes());
             self.block_buf
                 .extend_from_slice(&index.block_size.to_le_bytes());
-            self.block_buf
-                .extend_from_slice(&index.max_key.len().to_le_bytes());
+            self.block_buf.extend_from_slice(&key_len.to_le_bytes());
             self.block_buf
                 .extend_from_slice(&index.max_seq.to_le_bytes());
-            self.block_buf.extend_from_slice(&index.max_key.as_slice());
+            self.block_buf.extend_from_slice(&index.max_key);
         }
 
         let index_block_len = self.block_buf.len() as u64;
-
-        self.flush_block()?;
+        self.writer
+            .write_all(&self.block_buf)
+            .map_err(SSTError::WriteError)?;
 
         let table_footer = TableFooter {
             index_block_offset,
@@ -214,13 +250,65 @@ impl<W: Writer> SSTableBuilder<W> {
         }
         .encode();
 
-        self.writer.write_all(&table_footer)?;
+        self.writer
+            .write_all(&table_footer)
+            .map_err(SSTError::WriteError)?;
+        self.table_size += FOOTER_SIZE;
 
+        self.writer.flush().map_err(SSTError::WriteError)?;
+        self.writer.sync_data();
         Ok(())
     }
 }
 
-pub struct SSTableReader<R: Read> {
+pub trait Reader: Read + Seek {
+    fn pread(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError>;
+
+    fn size(&self) -> Result<u64, SSTError>;
+}
+
+impl Reader for File {
+    fn pread(&mut self, buffer: &mut [u8], offset: u64) -> Result<(), SSTError> {
+        self.read_exact_at(buffer, offset)
+            .map_err(SSTError::ReadError)?;
+        Ok(())
+    }
+
+    fn size(&self) -> Result<u64, SSTError> {
+        let table_size = self.metadata().map_err(SSTError::ReadError)?.len();
+
+        Ok(table_size)
+    }
+}
+
+pub struct SSTableReader<R: Reader> {
     reader: R,
     sparse_index: Vec<BlockIndex>,
+    block: Vec<u8>, 
+}
+
+impl<R: Reader> SSTableReader<R> {
+    fn read_footer(&mut self) -> Result<TableFooter, SSTError> {
+        let table_size = self.reader.size()?;
+        let mut table_footer = [0; 24];
+        self.reader
+            .pread(&mut table_footer, table_size - FOOTER_SIZE as u64)?;
+        let table_footer = TableFooter::decode(&table_footer)?;
+
+        if table_footer.magic_number != TABLE_MAGIC_NUMBER {
+            return Err(SSTError::CorruptTable);
+        }
+
+        if table_footer.index_block_offset + table_footer.index_block_len
+            != table_size - FOOTER_SIZE as u64
+        {
+            return Err(SSTError::CorruptTable);
+        }
+
+        Ok(table_footer)
+    }
+
+    fn read_sparse_index(&mut self, table_footer: TableFooter) -> Result<(), SSTError>{ 
+        
+    }
 }

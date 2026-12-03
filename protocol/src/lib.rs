@@ -1,29 +1,40 @@
 #![allow(unused)]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::HashMap, net::SocketAddr};
+use thiserror::Error;
 
 pub trait JsonCodec: Serialize + DeserializeOwned + Sized {
-    fn serialize(&self) -> serde_json::Result<Vec<u8>> {
-        let mut data = serde_json::to_vec(self)?;
+    fn serialize(&self) -> Result<Vec<u8>, CodecError> {
+        let mut data = serde_json::to_vec(self).map_err(|_|CodecError::SerializationError)?;
         data.push(b'\n');
         Ok(data)
     }
-    fn deserialize(bytes: &[u8]) -> serde_json::Result<Self> {
-        serde_json::from_slice(bytes)
+    fn deserialize(bytes: &[u8]) -> Result<Self, CodecError> {
+        serde_json::from_slice(bytes).map_err(|_| CodecError::DeserializationError)
     }
 }
 
 pub trait BinCodec: Serialize + DeserializeOwned {
-    fn serialize_record(&self) -> postcard::Result<Vec<u8>> {
-         postcard::to_allocvec(self)
+    fn serialize_record(&self) -> Result<Vec<u8>, CodecError> {
+         postcard::to_allocvec(self).map_err(|_| CodecError::SerializationError)
     }
 
-    fn deserialize_record(bytes: &[u8]) -> postcard::Result<Self> 
+    fn deserialize_record(bytes: &[u8]) -> Result<Self, CodecError> 
     where Self: Sized,
     {
-        postcard::from_bytes(bytes)
+        postcard::from_bytes(bytes).map_err(|_| CodecError::DeserializationError)
     }
 }
+
+#[derive(Debug, Error)]
+pub enum CodecError {
+    #[error("Failed to serialize record")]
+    SerializationError, 
+
+    #[error("Failed to serialize record")]
+    DeserializationError,
+}
+
 
 impl<T: Serialize + DeserializeOwned> JsonCodec for T {}
 

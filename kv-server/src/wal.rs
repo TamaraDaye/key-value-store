@@ -1,5 +1,6 @@
 #![allow(unused)]
 
+use crate::errors::WalError;
 //TODO: use batched writes to make writes efficient and faster can afford buf writer
 //
 use crate::{DbPaths, storage_engine::Writer};
@@ -107,7 +108,7 @@ pub struct WalReader<R: Read> {
 //TODO: implement iterator for wal
 
 impl<R: Read> WalReader<R> {
-    pub fn read_record(&mut self) -> Option<WalRecord> {
+    pub fn read_record(&mut self) -> Result<WalRecord, WalError> {
         let mut in_fragmented_record = false;
         self.record_buffer.clear();
 
@@ -115,18 +116,22 @@ impl<R: Read> WalReader<R> {
             let (header, range) = self.read_physical_record()?;
             let payload_length = range.len();
 
-            let fragment_type = FragmentType::try_from(header[0]).ok()?;
+            let fragment_type =
+                FragmentType::try_from(header[0]).map_err(|_| WalError::DeserializationError)?;
+
             let expected_crc = u32::from_le_bytes([header[3], header[4], header[5], header[6]]);
 
-            let actual_crc = generate_checksum(fragment_type, &self.block[range.clone()]).ok()?;
+            let actual_crc = generate_checksum(fragment_type, &self.block[range.clone()])
+                .map_err(|_| WalError::CorruptRecord)?;
+
             if expected_crc != actual_crc {
-                return None;
+                return Err(WalError::CorruptRecord);
             }
 
             match fragment_type {
                 FragmentType::First => {
                     if in_fragmented_record {
-                        return None;
+                        return Err(WalError::CorruptRecord);
                     }
                     in_fragmented_record = true;
                     self.record_buffer.extend_from_slice(&self.block[range]);
@@ -134,37 +139,37 @@ impl<R: Read> WalReader<R> {
 
                 FragmentType::Middle => {
                     if !in_fragmented_record {
-                        return None;
+                        return Err(WalError::CorruptRecord);
                     }
                     self.record_buffer.extend_from_slice(&self.block[range]);
                 }
 
                 FragmentType::Last => {
                     if !in_fragmented_record {
-                        return None;
+                        return Err(WalError::CorruptRecord);
                     }
                     self.record_buffer.extend_from_slice(&self.block[range]);
                     self.last_record_offset += HEADER_SIZE + payload_length;
-                    return WalRecord::deserialize_record(&self.record_buffer).ok();
+                    return WalRecord::deserialize_record(&self.record_buffer)
+                        .map_err(|_| WalError::DeserializationError);
                 }
 
                 FragmentType::Full => {
                     if in_fragmented_record {
-                        return None;
+                        return Err(WalError::CorruptRecord);
                     }
                     self.last_record_offset += HEADER_SIZE + payload_length;
-                    return WalRecord::deserialize_record(&self.block[range]).ok();
+                    return WalRecord::deserialize_record(&self.block[range])
+                        .map_err(|_| WalError::DeserializationError);
                 }
             }
         }
     }
 
-    fn read_physical_record(&mut self) -> Option<([u8; HEADER_SIZE], Range<usize>)> {
+    fn read_physical_record(&mut self) -> Result<([u8; HEADER_SIZE], Range<usize>), WalError> {
         loop {
             if self.block_size - self.block_offset <= HEADER_SIZE {
-                if !self.read_block() {
-                    return None;
-                }
+                let read = self.read_block()?;
             }
 
             let mut header = [0u8; HEADER_SIZE];
@@ -178,15 +183,15 @@ impl<R: Read> WalReader<R> {
             //segment or block written to isn't a full BLOCK_SIZE and only the header of the block
             //was successfully written to the disk page which could indicate a corrupted block
             if payload_end > self.block_size {
-                return None;
+                return Err(WalError::CorruptRecord);
             }
 
             self.block_offset = payload_end;
-            return Some((header, payload_start..payload_end));
+            return Ok((header, payload_start..payload_end));
         }
     }
 
-    fn read_block(&mut self) -> bool {
+    fn read_block(&mut self) -> Result<bool, WalError> {
         self.block_size = 0;
         self.block_offset = 0;
 
@@ -194,12 +199,12 @@ impl<R: Read> WalReader<R> {
             match self.log_file.read(&mut self.block[self.block_size..]) {
                 Ok(0) => break,
                 Ok(n) => self.block_size += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(WalError::ReadError(e)),
             }
         }
 
-        self.block_size > 0
+        Ok(self.block_size > 0)
     }
 }
 
@@ -306,18 +311,15 @@ impl WalRecord {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_writer(){}
+    fn test_writer() {}
 
+    fn test_reader() {}
 
-    fn test_reader(){}
+    fn test_fragmentation() {}
 
-
-    fn test_fragmentation(){}
-
-    fn test_truncated_writes(){}
+    fn test_truncated_writes() {}
 }

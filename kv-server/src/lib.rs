@@ -3,6 +3,7 @@ pub mod server;
 pub mod storage_engine;
 pub mod wal;
 pub mod sst;
+pub mod errors;
 
 use std::path::PathBuf;
 use crc32c::crc32c;
