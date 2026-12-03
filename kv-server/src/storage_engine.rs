@@ -75,6 +75,11 @@ pub struct SkipNode {
     pub next: [u32; MAX_HEIGHT],
 }
 
+#[inline]
+pub(crate) fn compare_internal_key(a_key: &[u8], a_seq: u64, b_key: &[u8], b_seq: u64) -> Ordering {
+    a_key.cmp(b_key).then_with(|| b_seq.cmp(&a_seq))
+}
+
 impl Display for SkipNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -170,10 +175,6 @@ impl MemTable {
         height.min(MAX_HEIGHT)
     }
 
-    #[inline]
-    fn compare_internal_key(a_key: &[u8], a_seq: u64, b_key: &[u8], b_seq: u64) -> Ordering {
-        a_key.cmp(b_key).then_with(|| b_seq.cmp(&a_seq))
-    }
 
     fn find_predecessors(&self, target_key: &[u8], target_seq: u64) -> [u32; MAX_HEIGHT] {
         let mut update = [0u32; MAX_HEIGHT];
@@ -189,7 +190,7 @@ impl MemTable {
                 let next_node = &self.nodes[next as usize];
                 let next_key = self.get_bytes(next_node.key);
 
-                match Self::compare_internal_key(
+                match compare_internal_key(
                     next_key,
                     next_node.seq_number,
                     target_key,

@@ -1,6 +1,7 @@
 #![allow(unused)]
 use crate::errors::SSTError::{self, WriteError};
-use crate::storage_engine::{OpType, TableEntry, Writer};
+use crate::storage_engine::{self, OpType, TableEntry, Writer};
+use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, ErrorKind, IoSlice, Read, Seek, Write};
 use std::os::unix::prelude::FileExt;
@@ -10,7 +11,7 @@ use std::os::unix::prelude::FileExt;
 //Footer size should represent the size of the block footer on full
 pub const ENTRY_HEADER_SIZE: usize = 13;
 pub const DEFAULT_BLOCK_SIZE: usize = 32 * 1024;
-pub const FOOTER_SIZE: usize = 24;
+pub const FOOTER_SIZE: usize = 32;
 pub const TABLE_MAGIC_NUMBER: u64 = 0x5253_4944_4955_4D31;
 pub const BLOCK_INDEX_SIZE: usize = 20;
 
@@ -54,7 +55,7 @@ impl TableFooter {
 
         bytes[0..8].copy_from_slice(&self.index_block_offset.to_le_bytes());
         bytes[8..16].copy_from_slice(&self.index_block_len.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.index_block_len.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.index_metadata_len.to_le_bytes());
         bytes[24..32].copy_from_slice(&self.magic_number.to_le_bytes());
 
         bytes
@@ -121,9 +122,9 @@ fn encode_entry_header(
 ) -> io::Result<()> {
     let key_len = u32::try_from(key_len)
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "key length exceeds u32"))?;
-    dst[0] = op_type as u8;
-    dst[1..4].copy_from_slice(&key_len.to_le_bytes());
-    dst[4..].copy_from_slice(&seq_num.to_le_bytes());
+    dst[12] = op_type as u8;
+    dst[0..4].copy_from_slice(&key_len.to_le_bytes());
+    dst[4..12].copy_from_slice(&seq_num.to_le_bytes());
     Ok(())
 }
 
@@ -155,7 +156,7 @@ impl<W: Writer> SSTableBuilder<W> {
     fn new(w: W, block_size: usize) -> Self {
         Self {
             writer: w,
-            block_buf: Vec::with_capacity(DEFAULT_BLOCK_SIZE),
+            block_buf: Vec::with_capacity(block_size),
             block_directory: BlockOffsetDirectory::new(),
             block_offset: 0,
             sparse_index: SparseIndex {
@@ -269,8 +270,7 @@ impl<W: Writer> SSTableBuilder<W> {
         let table_footer = TableFooter {
             index_block_offset,
             index_block_len,
-            index_metadata_len: (self.sparse_index.entries.len()
-                * std::mem::size_of::<BlockIndex>()) as u64,
+            index_metadata_len: (self.sparse_index.entries.len() * BLOCK_INDEX_SIZE) as u64,
             magic_number: TABLE_MAGIC_NUMBER,
         }
         .encode();
@@ -314,9 +314,16 @@ impl Reader for File {
     // }
 }
 
+
+pub enum LookupResult {
+    Found(Vec<u8>), 
+    Deleted, 
+    NotFound
+}
+
 pub struct SSTableReader<R: Reader> {
     reader: R,
-    sparse_index: Vec<BlockIndex>,
+    sparse_index: SparseIndex,
     block: Vec<u8>,
 }
 
@@ -371,7 +378,7 @@ impl<R: Reader> SSTableReader<R> {
                     block_size,
                     max_key_len,
                     max_seq,
-                    max_key_start: key_cursor as u32,
+                    max_key_start: (key_cursor as u64 - table_footer.index_metadata_len) as u32,
                 }
             });
 
@@ -386,8 +393,56 @@ impl<R: Reader> SSTableReader<R> {
         Ok(sparse_index)
     }
 
+    fn read(&mut self, target_key: &[u8], seq: u64) -> Result<Option<TableEntry<'_>>, SSTError> {
+        if let Some(block_id) = self.get_block_idx(target_key, seq) {
+            self.read_block(self.sparse_index.entries[block_id].block_offset as u64)?;
+            let trailer_start = self.block.len() - 4;
+            let num_entries = read_u32(&self.block[trailer_start..])? as usize;
+            let dir_len = num_entries * 4;
+            let dir_start = trailer_start - dir_len;
+            let entry_offset = |i: usize| -> Result<usize, SSTError> {
+                let pos = dir_start + i * 4;
+                Ok(read_u32(&self.block[pos..pos + 4])? as usize)
+            };
+            let mut lo = 0usize;
+            let mut hi = num_entries;
 
-    fn read(&self, key: &[u8]) -> TableEntry<'_> {
-        todo!()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let start = entry_offset(mid)?;
+                let key_len = read_u32(&self.block[start..start + 4])? as usize;
+                let seq_num = read_u64(&self.block[start + 4..start + 12])?;
+                let key_start = start + ENTRY_HEADER_SIZE;
+                let key_end = key_start + key_len;
+                let key = &self.block[key_start..key_end];
+
+                match storage_engine::compare_internal_key(key, seq_num, target_key, seq) {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Equal | Ordering::Greater => hi = mid,
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn get_block_idx(&self, target_key: &[u8], snapshot_seq: u64) -> Option<usize> {
+        let block_idx = self.sparse_index.entries.partition_point(|entry| {
+            let entry_key = &self.sparse_index.buffer
+                [entry.max_key_start as usize..(entry.max_key_start + entry.max_key_len) as usize];
+            storage_engine::compare_internal_key(entry_key, entry.max_seq, target_key, snapshot_seq)
+                == Ordering::Less
+        });
+
+        if block_idx == self.sparse_index.entries.len() {
+            return None;
+        }
+
+        Some(block_idx)
+    }
+
+    fn read_block(&mut self, block_offset: u64) -> Result<(), SSTError> {
+        self.reader
+            .pread_exact(&mut self.block, block_offset as u64)
     }
 }
